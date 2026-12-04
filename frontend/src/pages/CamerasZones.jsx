@@ -55,6 +55,7 @@ export default function CamerasZones() {
 
   // In-browser device camera state & hardware source selection
   const [isWebcamActive, setIsWebcamActive] = useState(false);
+  const [isConnectingCamera, setIsConnectingCamera] = useState(false);
   const [isVirtualCamera, setIsVirtualCamera] = useState(false);
   const [cameraSource, setCameraSource] = useState('WEBCAM'); // 'WEBCAM' | 'MOBILE' | 'USB' | 'VIRTUAL'
   const [cameraError, setCameraError] = useState(null);
@@ -153,6 +154,19 @@ export default function CamerasZones() {
       stopWebcam();
     };
   }, [isAuthorized, user?.restaurantId]);
+
+  // Bind active MediaStream onto <video> elements after React mounts CAM-LIVE view
+  useEffect(() => {
+    if (!isWebcamActive || !streamRef.current) return;
+    if (videoRef.current && videoRef.current.srcObject !== streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+      videoRef.current.play().catch(() => {});
+    }
+    if (previewVideoRef.current && previewVideoRef.current.srcObject !== streamRef.current) {
+      previewVideoRef.current.srcObject = streamRef.current;
+      previewVideoRef.current.play().catch(() => {});
+    }
+  }, [isWebcamActive, isVirtualCamera, selectedCam?.cameraId]);
 
   // Continuous AI Vision Loop timer
   useEffect(() => {
@@ -876,9 +890,23 @@ export default function CamerasZones() {
         videoConstraints.facingMode = 'user';
       }
 
+      setIsConnectingCamera(true);
+      const getMediaWithTimeout = (constraints, timeoutMs = 2500) =>
+        Promise.race([
+          navigator.mediaDevices.getUserMedia(constraints),
+          new Promise((_, reject) =>
+            setTimeout(() => {
+              const timeoutErr = new Error('Camera hardware initialization timed out');
+              timeoutErr.name = 'NotReadableError';
+              reject(timeoutErr);
+            }, timeoutMs)
+          ),
+        ]);
+
       let stream;
+      let fallbackErr = null;
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
+        stream = await getMediaWithTimeout({
           video: videoConstraints,
           audio: false,
         });
@@ -887,14 +915,64 @@ export default function CamerasZones() {
         if (firstErr.name === 'NotAllowedError' || firstErr.name === 'PermissionDeniedError') {
           throw firstErr;
         }
-        // Fallback: relax facingMode constraint and retry
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: true,
-            audio: false,
-          });
-        } catch (secondErr) {
-          throw secondErr;
+        fallbackErr = firstErr;
+
+        // Inspect enumerated video inputs so single locked/missing cameras fall back fast
+        let videoInputs = [];
+        if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
+          try {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            videoInputs = devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
+          } catch (enumErr) {
+            if (enumErr.name === 'NotAllowedError' || enumErr.name === 'PermissionDeniedError') {
+              throw enumErr;
+            }
+          }
+        }
+
+        // Fallback 1: relax facingMode/resolution constraint when constrained or no deviceId listed
+        if (
+          !stream &&
+          firstErr.name !== 'NotFoundError' &&
+          firstErr.name !== 'DevicesNotFoundError' &&
+          (firstErr.name === 'OverconstrainedError' || videoInputs.length === 0)
+        ) {
+          try {
+            stream = await getMediaWithTimeout({
+              video: true,
+              audio: false,
+            });
+          } catch (secondErr) {
+            if (secondErr.name === 'NotAllowedError' || secondErr.name === 'PermissionDeniedError') {
+              throw secondErr;
+            }
+            fallbackErr = secondErr;
+          }
+        }
+
+        // Fallback 2: if multiple physical cameras exist, try each available camera deviceId
+        if (!stream && videoInputs.length > 1) {
+          for (const device of videoInputs) {
+            try {
+              stream = await getMediaWithTimeout({
+                video: { deviceId: { exact: device.deviceId } },
+                audio: false,
+              });
+              if (stream) break;
+            } catch (deviceErr) {
+              if (
+                deviceErr.name === 'NotAllowedError' ||
+                deviceErr.name === 'PermissionDeniedError'
+              ) {
+                throw deviceErr;
+              }
+              fallbackErr = deviceErr;
+            }
+          }
+        }
+
+        if (!stream && fallbackErr) {
+          throw fallbackErr;
         }
       }
 
@@ -909,6 +987,7 @@ export default function CamerasZones() {
       }
       setIsWebcamActive(true);
       setIsVirtualCamera(false);
+      setCameraError(null);
 
       const sourceLabel = sourceType === 'MOBILE' ? 'Mobile Camera' : sourceType === 'USB' ? 'USB / System Cam' : 'Webcam';
       const webcamCam = {
@@ -921,28 +1000,55 @@ export default function CamerasZones() {
 
       setCameras((prev) => [webcamCam, ...prev.filter((c) => !c.isWebcam)]);
       setSelectedCam(webcamCam);
+      setAiStatusMessage(`LIVE: ${sourceLabel} connected and streaming to Edge AI inference.`);
+      setTimeout(() => setAiStatusMessage(null), 4000);
     } catch (err) {
       console.warn('[CamerasZones] Camera permission denied/error:', err?.message || err);
-      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+      const errMsgLower = (err?.message || '').toLowerCase();
+      const isPermissionDenied =
+        err?.name === 'NotAllowedError' ||
+        err?.name === 'PermissionDeniedError' ||
+        errMsgLower.includes('permission denied');
+      const isHardwareUnavailable =
+        err?.name === 'NotFoundError' ||
+        err?.name === 'DevicesNotFoundError' ||
+        err?.name === 'OverconstrainedError' ||
+        err?.name === 'NotReadableError' ||
+        err?.name === 'TrackStartError' ||
+        err?.name === 'AbortError' ||
+        err?.name === 'SecurityError' ||
+        errMsgLower.includes('not found') ||
+        errMsgLower.includes('could not start video source') ||
+        errMsgLower.includes('in use') ||
+        errMsgLower.includes('starting video');
+
+      if (isPermissionDenied) {
         setCameraError(
           'Camera permission was denied. Please allow camera access in your browser.'
         );
-      } else if (
-        err.name === 'NotFoundError' ||
-        err.name === 'DevicesNotFoundError' ||
-        (err.message && err.message.toLowerCase().includes('not found')) ||
-        err.name === 'OverconstrainedError'
-      ) {
-        // Physical camera device absent on this hardware -> seamlessly start Virtual AI Simulation!
-        const sourceLabel = sourceType === 'MOBILE' ? 'Mobile Cam (Simulated)' : sourceType === 'USB' ? 'USB Cam (Simulated)' : 'Webcam (Simulated)';
+      } else if (isHardwareUnavailable) {
+        // Physical camera missing, locked by another app/driver, or unreadable -> seamlessly start Virtual AI Simulation!
+        const sourceLabel =
+          sourceType === 'MOBILE'
+            ? 'Mobile Cam (Simulated)'
+            : sourceType === 'USB'
+              ? 'USB Cam (Simulated)'
+              : 'Webcam (Simulated)';
         startVirtualCameraStream(sourceLabel);
+        setAiStatusMessage(
+          'Hardware camera is currently busy or unavailable. Virtual AI Camera stream started automatically.'
+        );
+        setTimeout(() => setAiStatusMessage(null), 5000);
       } else {
-        setCameraError(err.message || 'Unable to access device camera.');
+        setCameraError(err?.message || 'Unable to access device camera.');
       }
+    } finally {
+      setIsConnectingCamera(false);
     }
   };
 
   const toggleDeviceCamera = async () => {
+    if (isConnectingCamera) return;
     if (isWebcamActive) {
       stopWebcam();
       const defaultCam = cameras.find((c) => !c.isWebcam) || INITIAL_CAMERAS[0];
@@ -955,7 +1061,7 @@ export default function CamerasZones() {
 
   const changeCameraSource = async (newSource) => {
     setCameraSource(newSource);
-    if (isWebcamActive) {
+    if (isWebcamActive || newSource === 'VIRTUAL') {
       stopWebcam();
       await startCameraStream(newSource);
     }
@@ -1247,7 +1353,8 @@ export default function CamerasZones() {
           {/* Connect / Disconnect Action Button */}
           <button
             onClick={toggleDeviceCamera}
-            className="px-3.5 py-2 rounded-xl text-xs font-bold transition-all duration-200 flex items-center justify-center gap-2 border shadow-sm grow sm:grow-0 min-h-[38px]"
+            disabled={isConnectingCamera}
+            className="px-3.5 py-2 rounded-xl text-xs font-bold transition-all duration-200 flex items-center justify-center gap-2 border shadow-sm grow sm:grow-0 min-h-[38px] disabled:opacity-70"
             style={{
               backgroundColor: isWebcamActive ? 'var(--status-occupied-bg)' : 'var(--bg-card)',
               borderColor: isWebcamActive ? 'var(--status-occupied-border)' : 'var(--border)',
@@ -1255,7 +1362,13 @@ export default function CamerasZones() {
             }}
           >
             <Camera className={`w-3.5 h-3.5 ${isWebcamActive ? 'text-red-500 animate-pulse' : 'text-emerald-500'}`} />
-            <span>{isWebcamActive ? 'Disconnect Camera' : 'Connect Device Camera'}</span>
+            <span>
+              {isConnectingCamera
+                ? 'Connecting Sensor...'
+                : isWebcamActive
+                  ? 'Disconnect Camera'
+                  : 'Connect Device Camera'}
+            </span>
           </button>
         </div>
       </div>

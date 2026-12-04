@@ -54,7 +54,7 @@ public class OrderController {
     }
 
     @PostMapping("/{id}/deliver")
-    @PreAuthorize("hasAnyRole('MANAGER', 'WAITER')")
+    @PreAuthorize("hasAnyRole('OWNER', 'MANAGER', 'WAITER')")
     public ResponseEntity<Order> deliverOrder(@PathVariable Long id) {
         Long restaurantId = TenantContext.getRestaurantId();
         return ResponseEntity.ok(orderService.updateOrderStatus(restaurantId, id, "SERVED"));
