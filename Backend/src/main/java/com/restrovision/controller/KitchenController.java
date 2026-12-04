@@ -40,21 +40,21 @@ public class KitchenController {
     }
 
     @PutMapping("/orders/{id}/start")
-    @PreAuthorize("hasAnyRole('MANAGER', 'KITCHEN')")
+    @PreAuthorize("hasAnyRole('OWNER', 'MANAGER', 'KITCHEN')")
     public ResponseEntity<Order> startOrder(@PathVariable Long id) {
         Long restaurantId = TenantContext.getRestaurantId();
         return ResponseEntity.ok(orderService.updateOrderStatus(restaurantId, id, "PREPARING"));
     }
 
     @PutMapping("/orders/{id}/ready")
-    @PreAuthorize("hasAnyRole('MANAGER', 'KITCHEN')")
+    @PreAuthorize("hasAnyRole('OWNER', 'MANAGER', 'KITCHEN')")
     public ResponseEntity<Order> markOrderReady(@PathVariable Long id) {
         Long restaurantId = TenantContext.getRestaurantId();
         return ResponseEntity.ok(orderService.updateOrderStatus(restaurantId, id, "READY"));
     }
 
     @PutMapping("/items/{id}/status")
-    @PreAuthorize("hasAnyRole('MANAGER', 'KITCHEN')")
+    @PreAuthorize("hasAnyRole('OWNER', 'MANAGER', 'KITCHEN')")
     public ResponseEntity<OrderItem> updateItemStatus(
             @PathVariable Long id,
             @RequestBody OrderItemStatusUpdateRequest request) {

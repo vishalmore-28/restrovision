@@ -15,7 +15,6 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api/v1/employees")
-@PreAuthorize("hasAnyRole('OWNER', 'MANAGER')")
 public class EmployeeController {
 
     private final EmployeeRepository employeeRepository;
@@ -27,12 +26,14 @@ public class EmployeeController {
     }
 
     @GetMapping
+    @PreAuthorize("hasAnyRole('OWNER', 'MANAGER')")
     public ResponseEntity<List<Employee>> getEmployees() {
         Long restaurantId = TenantContext.getRestaurantId();
         return ResponseEntity.ok(employeeRepository.findByRestaurantId(restaurantId));
     }
 
     @GetMapping("/workload")
+    @PreAuthorize("hasAnyRole('OWNER', 'MANAGER', 'WAITER')")
     public ResponseEntity<List<Map<String, Object>>> getWaitersWorkload() {
         Long restaurantId = TenantContext.getRestaurantId();
         return ResponseEntity.ok(workloadService.calculateWaitersWorkload(restaurantId));

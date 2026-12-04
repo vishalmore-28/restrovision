@@ -222,6 +222,61 @@ describe('CamerasZones Component', () => {
     });
   });
 
+  it('falls back gracefully to Virtual AI Camera stream when camera source is locked/unreadable (NotReadableError)', async () => {
+    const notReadableError = new Error('Could not start video source');
+    notReadableError.name = 'NotReadableError';
+    navigator.mediaDevices.getUserMedia.mockRejectedValue(notReadableError);
+    navigator.mediaDevices.enumerateDevices = vi.fn().mockResolvedValue([
+      { kind: 'videoinput', deviceId: 'cam-busy-1', label: 'Integrated Webcam' },
+    ]);
+
+    render(<CamerasZones />);
+
+    const connectBtn = screen.getByText(/Connect Device Camera/i);
+    fireEvent.click(connectBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.queryByText(/Could not start video source/i)
+      ).not.toBeInTheDocument();
+      expect(screen.getByText(/Disconnect Camera/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /CAM-LIVE/i })).toBeInTheDocument();
+      expect(screen.getByText(/Virtual AI Camera stream started automatically/i)).toBeInTheDocument();
+    });
+  });
+
+  it('retries alternate enumerated videoinput device when initial constraints fail before falling back', async () => {
+    const firstErr = new Error('Could not start video source');
+    firstErr.name = 'NotReadableError';
+
+    navigator.mediaDevices.enumerateDevices = vi.fn().mockResolvedValue([
+      { kind: 'videoinput', deviceId: 'busy-cam-0', label: 'Busy Virtual Cam' },
+      { kind: 'videoinput', deviceId: 'working-cam-1', label: 'USB External Webcam' },
+    ]);
+
+    navigator.mediaDevices.getUserMedia = vi.fn(async (constraints) => {
+      if (constraints?.video?.deviceId?.exact === 'working-cam-1') {
+        return mockMediaStream;
+      }
+      throw firstErr;
+    });
+
+    render(<CamerasZones />);
+
+    const connectBtn = screen.getByText(/Connect Device Camera/i);
+    fireEvent.click(connectBtn);
+
+    await waitFor(() => {
+      expect(navigator.mediaDevices.enumerateDevices).toHaveBeenCalledTimes(1);
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledWith({
+        video: { deviceId: { exact: 'working-cam-1' } },
+        audio: false,
+      });
+      expect(screen.getByText(/Disconnect Camera/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /CAM-LIVE/i })).toBeInTheDocument();
+    });
+  });
+
   it('triggers AI detection of seated party and synchronizes table state to OCCUPIED', async () => {
     render(<CamerasZones />);
 
