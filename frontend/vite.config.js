@@ -17,6 +17,10 @@ export default defineConfig({
         target: 'http://localhost:8080',
         ws: true,
       },
+      '/ai': {
+        target: 'http://localhost:8000',
+        changeOrigin: true,
+      },
     },
   },
   preview: {
@@ -29,6 +33,10 @@ export default defineConfig({
       '/ws': {
         target: 'http://localhost:8080',
         ws: true,
+      },
+      '/ai': {
+        target: 'http://localhost:8000',
+        changeOrigin: true,
       },
     },
   },

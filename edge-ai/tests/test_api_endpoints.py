@@ -113,3 +113,43 @@ class TestSentimentEndpoint:
         data = resp.json()
         assert data["sentiment"] in ("NEUTRAL", "POSITIVE")
         assert data["valence_score"] >= 0
+
+
+class TestCameraCascadeEndpoints:
+    def test_probe_prefers_cctv_when_rtsp_available(self, monkeypatch):
+        import app.main as main_mod
+        monkeypatch.setattr(main_mod, "ACTIVE_CCTV_URL", "rtsp://127.0.0.1:554/cam1")
+        monkeypatch.setattr(main_mod, "_probe_cv_source", lambda src: isinstance(src, str) and "rtsp://" in src)
+
+        resp = client.get("/ai/v1/cameras/probe")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["cctvAvailable"] is True
+        assert data["sourceType"] == "CCTV"
+        assert data["streamUrl"] == "/ai/v1/cameras/stream?source=cctv"
+
+    def test_probe_falls_back_to_system_cam_when_no_cctv(self, monkeypatch):
+        import app.main as main_mod
+        monkeypatch.setattr(main_mod, "ACTIVE_CCTV_URL", "")
+        monkeypatch.setattr(main_mod, "_probe_cv_source", lambda src: src == 0)
+
+        resp = client.get("/ai/v1/cameras/probe")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["cctvAvailable"] is False
+        assert data["systemCamAvailable"] is True
+        assert data["sourceType"] == "SYSTEM_CAM"
+        assert data["streamUrl"] == "/ai/v1/cameras/stream?source=system&index=0"
+
+    def test_probe_returns_none_when_no_hardware_available(self, monkeypatch):
+        import app.main as main_mod
+        monkeypatch.setattr(main_mod, "ACTIVE_CCTV_URL", "")
+        monkeypatch.setattr(main_mod, "_probe_cv_source", lambda src: False)
+
+        resp = client.get("/ai/v1/cameras/probe")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["cctvAvailable"] is False
+        assert data["systemCamAvailable"] is False
+        assert data["sourceType"] == "NONE"
+        assert data["streamUrl"] is None

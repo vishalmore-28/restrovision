@@ -372,4 +372,61 @@ describe('CamerasZones Component', () => {
       expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalled();
     });
   });
+
+  it('connects to live CCTV stream first when Edge AI probe reports cctvAvailable', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (url) => {
+      if (String(url).includes('/ai/v1/cameras/probe')) {
+        return {
+          ok: true,
+          json: async () => ({
+            cctvAvailable: true,
+            systemCamAvailable: false,
+            sourceType: 'CCTV',
+            streamUrl: '/ai/v1/cameras/stream?source=cctv',
+          }),
+        };
+      }
+      return { ok: false, json: async () => ({}) };
+    });
+
+    try {
+      render(<CamerasZones />);
+      fireEvent.click(screen.getByText(/Connect Device Camera/i));
+
+      await waitFor(() => {
+        expect(screen.getByText(/AI Vision Live: CCTV Feed Active/i)).toBeInTheDocument();
+        expect(screen.getByText(/CCTV RTSP Feed connected/i)).toBeInTheDocument();
+        expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('retries single physical camera by deviceId before falling back when initial constraint fails', async () => {
+    const firstErr = new Error('Constraint failed');
+    firstErr.name = 'OverconstrainedError';
+
+    navigator.mediaDevices.enumerateDevices = vi.fn().mockResolvedValue([
+      { kind: 'videoinput', deviceId: 'single-sys-cam', label: 'Integrated USB Camera' },
+    ]);
+    navigator.mediaDevices.getUserMedia = vi.fn(async (constraints) => {
+      if (constraints?.video?.deviceId?.exact === 'single-sys-cam') {
+        return mockMediaStream;
+      }
+      throw firstErr;
+    });
+
+    render(<CamerasZones />);
+    fireEvent.click(screen.getByText(/Connect Device Camera/i));
+
+    await waitFor(() => {
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledWith({
+        video: { deviceId: { exact: 'single-sys-cam' } },
+        audio: false,
+      });
+      expect(screen.getByText(/Disconnect Camera/i)).toBeInTheDocument();
+    });
+  });
 });

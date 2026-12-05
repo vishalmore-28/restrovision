@@ -57,10 +57,13 @@ export default function CamerasZones() {
   const [isWebcamActive, setIsWebcamActive] = useState(false);
   const [isConnectingCamera, setIsConnectingCamera] = useState(false);
   const [isVirtualCamera, setIsVirtualCamera] = useState(false);
-  const [cameraSource, setCameraSource] = useState('WEBCAM'); // 'WEBCAM' | 'MOBILE' | 'USB' | 'VIRTUAL'
+  const [externalStreamUrl, setExternalStreamUrl] = useState(null);
+  const [cctvRtspUrl, setCctvRtspUrl] = useState('');
+  const [cameraSource, setCameraSource] = useState('WEBCAM'); // 'CCTV' | 'WEBCAM' | 'MOBILE' | 'USB' | 'VIRTUAL'
   const [cameraError, setCameraError] = useState(null);
   const videoRef = useRef(null);
   const previewVideoRef = useRef(null);
+  const mjpegImgRef = useRef(null);
   const streamRef = useRef(null);
   const virtualCanvasRef = useRef(null);
   const virtualAnimFrameRef = useRef(null);
@@ -250,7 +253,15 @@ export default function CamerasZones() {
   // Optical Frame Differencing and Real-Time Presence Analyzer
   const processLiveVideoFrame = () => {
     const video = videoRef.current;
-    if (!video || video.readyState < 2 || video.paused || video.ended) {
+    const mjpeg = mjpegImgRef.current;
+    const hasVideo = video && video.readyState >= 2 && !video.paused && !video.ended;
+    const hasMjpeg = Boolean(externalStreamUrl && mjpeg && mjpeg.complete && mjpeg.naturalWidth > 0);
+    const visualSource = hasVideo ? video : hasMjpeg ? mjpeg : null;
+    if (!visualSource) {
+      if (externalStreamUrl) {
+        drawDetectionOverlay(mainOverlayCanvasRef.current, detectedPersonRef.current, true);
+        drawDetectionOverlay(previewOverlayCanvasRef.current, detectedPersonRef.current, false);
+      }
       return;
     }
 
@@ -269,7 +280,7 @@ export default function CamerasZones() {
     if (!cvCtx) return;
 
     try {
-      cvCtx.drawImage(video, 0, 0, analysisW, analysisH);
+      cvCtx.drawImage(visualSource, 0, 0, analysisW, analysisH);
       const currentFrame = cvCtx.getImageData(0, 0, analysisW, analysisH);
       if (!currentFrame || !currentFrame.data || currentFrame.data.length < 100) return;
 
@@ -385,7 +396,7 @@ export default function CamerasZones() {
   const drawDetectionOverlay = (canvas, person, isMainViewer = true) => {
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    if (!ctx || typeof ctx.strokeRect !== 'function') return;
 
     const w = canvas.width;
     const h = canvas.height;
@@ -524,7 +535,7 @@ export default function CamerasZones() {
   const drawSimulatedCctvAiOverlay = (canvas, camId, isMainViewer = true) => {
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    if (!ctx || typeof ctx.fillRect !== 'function') return;
 
     const w = canvas.width;
     const h = canvas.height;
@@ -863,21 +874,111 @@ export default function CamerasZones() {
     setTimeout(() => setAiStatusMessage(null), 4000);
   };
 
-  // 1-Click Browser Camera Permission & Stream with Hardware Source Routing & Virtual Fallback
+  // Probe Edge AI node (/ai/v1/cameras/probe) for live RTSP CCTV or OS System Camera
+  const probeEdgeCamera = async (rtspOverride = cctvRtspUrl) => {
+    if (typeof fetch !== 'function') return null;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 1200) : null;
+    try {
+      const trimmed = (rtspOverride || '').trim();
+      const query = trimmed ? `?rtspUrl=${encodeURIComponent(trimmed)}` : '';
+      const resp = await fetch(`/ai/v1/cameras/probe${query}`, {
+        signal: controller?.signal,
+      });
+      if (!resp || !resp.ok) return null;
+      const contentType = resp.headers?.get?.('content-type');
+      if (contentType && !contentType.includes('application/json')) return null;
+      return await resp.json();
+    } catch (_) {
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  // Connect CAM-LIVE to Edge AI MJPEG CCTV or OS System Camera stream
+  const activateEdgeMjpegStream = (streamUrl, sourceLabel, resolvedSource) => {
+    setCameraError(null);
+    setExternalStreamUrl(streamUrl);
+    setIsWebcamActive(true);
+    setIsVirtualCamera(false);
+    setCameraSource(resolvedSource);
+
+    const edgeCam = {
+      cameraId: 999,
+      name: `CAM-LIVE: ${sourceLabel}`,
+      targetFps: 30.0,
+      edgeNodeId: resolvedSource === 'CCTV' ? 'edge-cctv-01' : 'edge-system-01',
+      isWebcam: true,
+      isExternalStream: true,
+    };
+    setCameras((prev) => [edgeCam, ...prev.filter((c) => !c.isWebcam)]);
+    setSelectedCam(edgeCam);
+    setAiStatusMessage(`LIVE: ${sourceLabel} connected cleanly and streaming Edge AI analysis.`);
+    setTimeout(() => setAiStatusMessage(null), 5000);
+  };
+
+  // Priority Cascade: CCTV (if available) -> System / USB Cam -> Webcam -> Virtual AI
   const startCameraStream = async (sourceType = cameraSource) => {
     setCameraError(null);
 
-    // If Virtual AI simulation selected directly
+    // Direct Virtual AI simulation
     if (sourceType === 'VIRTUAL') {
       startVirtualCameraStream('Virtual AI Cam');
       return;
     }
 
+    setIsConnectingCamera(true);
+    let edgeProbe = null;
+
     try {
+      // 1. Check live CCTV availability first (for CCTV, default WEBCAM, or USB cascade)
+      if (sourceType === 'CCTV' || sourceType === 'WEBCAM' || sourceType === 'USB') {
+        if (sourceType === 'CCTV' && cctvRtspUrl.trim() && typeof fetch === 'function') {
+          await fetch('/ai/v1/cameras/cctv-config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rtspUrl: cctvRtspUrl.trim() }),
+          }).catch(() => {});
+        }
+        edgeProbe = await probeEdgeCamera();
+        if (edgeProbe?.cctvAvailable && edgeProbe?.streamUrl) {
+          activateEdgeMjpegStream(edgeProbe.streamUrl, 'CCTV RTSP Feed', 'CCTV');
+          return;
+        }
+        if (sourceType === 'CCTV' && edgeProbe?.systemCamAvailable && edgeProbe?.streamUrl) {
+          activateEdgeMjpegStream(edgeProbe.streamUrl, 'System Camera (Edge AI)', 'USB');
+          return;
+        }
+      }
+
+      // 2. Fall back to System / USB Cam or Built-in Webcam via WebRTC MediaDevices
       if (!navigator.mediaDevices?.getUserMedia) {
+        if (edgeProbe?.systemCamAvailable && edgeProbe?.streamUrl) {
+          activateEdgeMjpegStream(edgeProbe.streamUrl, 'System Camera (Edge AI)', 'USB');
+          return;
+        }
+        const isInsecureLan = typeof window !== 'undefined' && window.isSecureContext === false;
         startVirtualCameraStream('Virtual AI Cam');
+        if (isInsecureLan) {
+          setCameraError(
+            `Browser blocked physical camera on non-HTTPS address (${window.location.host}). Open http://localhost:${window.location.port || '5173'} on this PC (or use HTTPS / deployed URL) to allow real Webcam access — Virtual AI fallback is running.`
+          );
+        }
         return;
       }
+
+      const getMediaWithTimeout = (constraints, timeoutMs = 6000) =>
+        Promise.race([
+          navigator.mediaDevices.getUserMedia(constraints),
+          new Promise((_, reject) =>
+            setTimeout(() => {
+              const timeoutErr = new Error('Camera hardware initialization timed out');
+              timeoutErr.name = 'NotReadableError';
+              reject(timeoutErr);
+            }, timeoutMs)
+          ),
+        ]);
 
       let videoConstraints = {
         width: { ideal: 1280 },
@@ -890,19 +991,6 @@ export default function CamerasZones() {
         videoConstraints.facingMode = 'user';
       }
 
-      setIsConnectingCamera(true);
-      const getMediaWithTimeout = (constraints, timeoutMs = 2500) =>
-        Promise.race([
-          navigator.mediaDevices.getUserMedia(constraints),
-          new Promise((_, reject) =>
-            setTimeout(() => {
-              const timeoutErr = new Error('Camera hardware initialization timed out');
-              timeoutErr.name = 'NotReadableError';
-              reject(timeoutErr);
-            }, timeoutMs)
-          ),
-        ]);
-
       let stream;
       let fallbackErr = null;
       try {
@@ -911,13 +999,11 @@ export default function CamerasZones() {
           audio: false,
         });
       } catch (firstErr) {
-        // If permission was denied by user, throw immediately to display permission prompt
         if (firstErr.name === 'NotAllowedError' || firstErr.name === 'PermissionDeniedError') {
           throw firstErr;
         }
         fallbackErr = firstErr;
 
-        // Inspect enumerated video inputs so single locked/missing cameras fall back fast
         let videoInputs = [];
         if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
           try {
@@ -930,29 +1016,16 @@ export default function CamerasZones() {
           }
         }
 
-        // Fallback 1: relax facingMode/resolution constraint when constrained or no deviceId listed
-        if (
-          !stream &&
-          firstErr.name !== 'NotFoundError' &&
-          firstErr.name !== 'DevicesNotFoundError' &&
-          (firstErr.name === 'OverconstrainedError' || videoInputs.length === 0)
-        ) {
-          try {
-            stream = await getMediaWithTimeout({
-              video: true,
-              audio: false,
-            });
-          } catch (secondErr) {
-            if (secondErr.name === 'NotAllowedError' || secondErr.name === 'PermissionDeniedError') {
-              throw secondErr;
-            }
-            fallbackErr = secondErr;
-          }
-        }
+        // Prioritize external/USB System cameras first, then built-in webcam
+        const prioritizedInputs = [...videoInputs].sort((a, b) => {
+          const score = (lbl = '') =>
+            /usb|external|logi|hd pro|capture|droid|obs/i.test(lbl) ? 0 : /integrated|facetime|webcam|front/i.test(lbl) ? 1 : 2;
+          return score(a.label) - score(b.label);
+        });
 
-        // Fallback 2: if multiple physical cameras exist, try each available camera deviceId
-        if (!stream && videoInputs.length > 1) {
-          for (const device of videoInputs) {
+        // Fallback A: try exact deviceIds across ALL enumerated cameras (including single-cam setups!)
+        if (!stream && prioritizedInputs.length >= 1) {
+          for (const device of prioritizedInputs) {
             try {
               stream = await getMediaWithTimeout({
                 video: { deviceId: { exact: device.deviceId } },
@@ -971,12 +1044,28 @@ export default function CamerasZones() {
           }
         }
 
+        // Fallback B: relaxed `{ video: true, audio: false }`
+        if (!stream && firstErr.name !== 'NotFoundError' && firstErr.name !== 'DevicesNotFoundError') {
+          try {
+            stream = await getMediaWithTimeout({
+              video: true,
+              audio: false,
+            });
+          } catch (secondErr) {
+            if (secondErr.name === 'NotAllowedError' || secondErr.name === 'PermissionDeniedError') {
+              throw secondErr;
+            }
+            fallbackErr = secondErr;
+          }
+        }
+
         if (!stream && fallbackErr) {
           throw fallbackErr;
         }
       }
 
       streamRef.current = stream;
+      setExternalStreamUrl(null);
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         videoRef.current.play().catch(() => {});
@@ -989,7 +1078,12 @@ export default function CamerasZones() {
       setIsVirtualCamera(false);
       setCameraError(null);
 
-      const sourceLabel = sourceType === 'MOBILE' ? 'Mobile Camera' : sourceType === 'USB' ? 'USB / System Cam' : 'Webcam';
+      const sourceLabel =
+        sourceType === 'MOBILE'
+          ? 'Mobile Camera'
+          : sourceType === 'USB' || sourceType === 'CCTV'
+            ? 'System / USB Cam'
+            : 'Webcam';
       const webcamCam = {
         cameraId: 999,
         name: `CAM-LIVE: ${sourceLabel}`,
@@ -1027,16 +1121,27 @@ export default function CamerasZones() {
           'Camera permission was denied. Please allow camera access in your browser.'
         );
       } else if (isHardwareUnavailable) {
-        // Physical camera missing, locked by another app/driver, or unreadable -> seamlessly start Virtual AI Simulation!
+        // Check Edge AI OS system camera before falling back to Virtual AI simulation
+        const lateProbe = edgeProbe || (await probeEdgeCamera());
+        if (lateProbe?.cctvAvailable && lateProbe?.streamUrl) {
+          activateEdgeMjpegStream(lateProbe.streamUrl, 'CCTV RTSP Feed', 'CCTV');
+          return;
+        }
+        if (lateProbe?.systemCamAvailable && lateProbe?.streamUrl) {
+          activateEdgeMjpegStream(lateProbe.streamUrl, 'System Camera (Edge AI)', 'USB');
+          return;
+        }
+
+        // Physical CCTV, System Cam, and Webcam unavailable -> Virtual AI Simulation!
         const sourceLabel =
           sourceType === 'MOBILE'
             ? 'Mobile Cam (Simulated)'
-            : sourceType === 'USB'
-              ? 'USB Cam (Simulated)'
+            : sourceType === 'USB' || sourceType === 'CCTV'
+              ? 'System / USB Cam (Simulated)'
               : 'Webcam (Simulated)';
         startVirtualCameraStream(sourceLabel);
         setAiStatusMessage(
-          'Hardware camera is currently busy or unavailable. Virtual AI Camera stream started automatically.'
+          'No physical CCTV, System Cam, or Webcam detected/unlocked. Virtual AI Camera stream started automatically.'
         );
         setTimeout(() => setAiStatusMessage(null), 5000);
       } else {
@@ -1092,6 +1197,7 @@ export default function CamerasZones() {
     }
     setIsWebcamActive(false);
     setIsVirtualCamera(false);
+    setExternalStreamUrl(null);
   };
 
   // Real-Time AI Detection Trigger: Seated Party (Table T01)
@@ -1180,10 +1286,6 @@ export default function CamerasZones() {
         await api.overrideTableStatus(1, 'DIRTY', 'AI Vision: Patrons vacated, dishes remaining on table');
       }
 
-      if (api.createTask) {
-        await api.createTask({ tableId: 1, tableCode: 'T01', taskType: 'TABLE_CLEANING', priority: 'HIGH', status: 'OPEN' }).catch(() => {});
-      }
-
       const newEvent = {
         aiEventPk: Date.now(),
         eventType: 'TABLE_VACATED',
@@ -1220,7 +1322,18 @@ export default function CamerasZones() {
     setAiStatusMessage('AI Vision: Analyzing frame... Table T01 surface sanitized and reset.');
     soundService.playSuccessChime();
     try {
-      if (api.overrideTableStatus) {
+      let resolvedViaTask = false;
+      if (api.getTasks && api.completeTask) {
+        const tasks = await api.getTasks().catch(() => []);
+        const openT1Tasks = Array.isArray(tasks)
+          ? tasks.filter((t) => t.tableId === 1 && t.taskType === 'TABLE_CLEANING' && t.status !== 'COMPLETED')
+          : [];
+        for (const t of openT1Tasks) {
+          await api.completeTask(t.taskId).catch(() => {});
+          resolvedViaTask = true;
+        }
+      }
+      if (!resolvedViaTask && api.overrideTableStatus) {
         await api.overrideTableStatus(1, 'AVAILABLE', 'AI Vision: Surface clean & sanitized (Housekeeping Gate Passed)');
       }
 
@@ -1296,9 +1409,21 @@ export default function CamerasZones() {
         <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto w-full sm:w-auto">
           {/* Source Toggle: Webcam vs Mobile vs USB */}
           <div
-            className="flex items-center p-1 rounded-xl border text-[11px] font-semibold"
+            className="flex items-center p-1 rounded-xl border text-[11px] font-semibold flex-wrap gap-0.5"
             style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border)' }}
           >
+            <button
+              onClick={() => changeCameraSource('CCTV')}
+              className={`px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors ${
+                cameraSource === 'CCTV'
+                  ? 'bg-neutral-800 text-emerald-400 font-bold shadow-xs'
+                  : 'text-neutral-400 hover:text-neutral-200'
+              }`}
+              title="CCTV / RTSP IP Camera (Auto-fallback to System Cam / Webcam)"
+            >
+              <Tv className="w-3.5 h-3.5" />
+              <span>CCTV</span>
+            </button>
             <button
               onClick={() => changeCameraSource('WEBCAM')}
               className={`px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors ${
@@ -1373,19 +1498,63 @@ export default function CamerasZones() {
         </div>
       </div>
 
+      {/* Optional CCTV RTSP Stream Input when CCTV Source Selected */}
+      {cameraSource === 'CCTV' && (
+        <div
+          className="p-3 rounded-xl border flex flex-col sm:flex-row items-stretch sm:items-center gap-2 text-xs"
+          style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border)' }}
+        >
+          <span className="font-semibold shrink-0" style={{ color: 'var(--text-secondary)' }}>
+            RTSP / CCTV Stream URL:
+          </span>
+          <input
+            type="text"
+            value={cctvRtspUrl}
+            onChange={(e) => setCctvRtspUrl(e.target.value)}
+            placeholder="rtsp://admin:pass@192.168.1.100:554/stream1 (leave blank for auto CCTV/System/Webcam cascade)"
+            className="flex-1 px-3 py-1.5 rounded-lg border text-xs font-mono"
+            style={{
+              backgroundColor: 'var(--bg-main)',
+              borderColor: 'var(--border)',
+              color: 'var(--text-primary)',
+            }}
+          />
+          <button
+            onClick={() => startCameraStream('CCTV')}
+            disabled={isConnectingCamera}
+            className="px-3 py-1.5 rounded-lg font-bold text-xs bg-emerald-500 hover:bg-emerald-600 text-black transition-colors shrink-0 disabled:opacity-60"
+          >
+            Connect CCTV
+          </button>
+        </div>
+      )}
+
       {/* Permission / Notice Banner if error */}
       {cameraError && (
-        <div className="p-3 rounded-xl border border-red-500/30 bg-red-500/10 text-red-400 text-xs flex items-center justify-between">
+        <div className="p-3 rounded-xl border border-red-500/30 bg-red-500/10 text-red-400 text-xs flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>{cameraError}</span>
           </div>
-          <button
-            onClick={() => setCameraError(null)}
-            className="text-[11px] underline hover:opacity-80 ml-2"
-          >
-            Dismiss
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {typeof window !== 'undefined' && window.isSecureContext === false && (
+              <button
+                onClick={() => {
+                  const port = window.location.port ? `:${window.location.port}` : '';
+                  window.location.href = `http://localhost${port}`;
+                }}
+                className="px-2.5 py-1 rounded-lg bg-emerald-500 text-black font-bold text-[11px] hover:bg-emerald-400 transition-colors"
+              >
+                Open localhost:{window.location.port || '5173'}
+              </button>
+            )}
+            <button
+              onClick={() => setCameraError(null)}
+              className="text-[11px] underline hover:opacity-80 ml-1"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -1431,16 +1600,30 @@ export default function CamerasZones() {
 
           {/* CCTV Feed Canvas - Fully Responsive Aspect-Video */}
           <div className="bg-neutral-950 rounded-2xl border border-neutral-800 overflow-hidden relative shadow-lg aspect-video w-full flex items-center justify-center">
-            {/* Live WebRTC Camera Stream when selected */}
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
-                selectedCam?.isWebcam && isWebcamActive ? 'opacity-100 z-0' : 'opacity-0 -z-10 pointer-events-none'
-              }`}
-            />
+            {/* Live WebRTC or CCTV MJPEG Stream when selected */}
+            {externalStreamUrl && selectedCam?.isWebcam && isWebcamActive ? (
+              <img
+                ref={mjpegImgRef}
+                src={externalStreamUrl}
+                alt="Live CCTV / System Stream"
+                crossOrigin="anonymous"
+                onError={() => {
+                  setExternalStreamUrl(null);
+                  startVirtualCameraStream('Virtual AI Cam');
+                }}
+                className="absolute inset-0 w-full h-full object-cover z-0"
+              />
+            ) : (
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
+                  selectedCam?.isWebcam && isWebcamActive ? 'opacity-100 z-0' : 'opacity-0 -z-10 pointer-events-none'
+                }`}
+              />
+            )}
 
             {/* Real-Time Optical Computer Vision Overlay Canvas */}
             <canvas
@@ -1899,16 +2082,25 @@ export default function CamerasZones() {
 
                 {/* Preview Thumbnail Box with Dynamic AI Bounding Boxes */}
                 <div className="bg-neutral-950 rounded-xl border border-neutral-800 overflow-hidden relative aspect-video flex items-center justify-center shadow-inner group">
-                  {/* Live video mirror for CAM-LIVE if active */}
+                  {/* Live video or CCTV MJPEG mirror for CAM-LIVE if active */}
                   {isLiveWebcam && isWebcamActive && (
                     <>
-                      <video
-                        ref={previewVideoRef}
-                        autoPlay
-                        playsInline
-                        muted
-                        className="absolute inset-0 w-full h-full object-cover"
-                      />
+                      {externalStreamUrl ? (
+                        <img
+                          src={externalStreamUrl}
+                          alt="CAM-LIVE Preview"
+                          crossOrigin="anonymous"
+                          className="absolute inset-0 w-full h-full object-cover"
+                        />
+                      ) : (
+                        <video
+                          ref={previewVideoRef}
+                          autoPlay
+                          playsInline
+                          muted
+                          className="absolute inset-0 w-full h-full object-cover"
+                        />
+                      )}
                       <canvas
                         ref={previewOverlayCanvasRef}
                         width={320}

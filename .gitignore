@@ -39,6 +39,9 @@ wheels/
 .installed.cfg
 *.egg
 .pytest_cache/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 
 # OS & IDE
 .DS_Store
