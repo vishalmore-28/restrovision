@@ -6,7 +6,7 @@ import urllib.error
 
 sys.path.insert(0, '.')
 from app.state.occupancy_engine import TemporalTableStateEngine
-from app.events.signer import compute_hmac_signature
+from app.events.signer import compute_hmac_signature, resolve_edge_bearer_token
 
 print("==========================================================")
 print("  RESTROVISION Edge AI & Vision State Engine Verification")
@@ -80,7 +80,7 @@ try:
 
     req = urllib.request.Request("http://localhost:8080/api/v1/ai/events", data=raw_body)
     req.add_header("Content-Type", "application/json")
-    req.add_header("Authorization", "Bearer edge-token-pune-01")
+    req.add_header("Authorization", f"Bearer {resolve_edge_bearer_token()}")
     req.add_header("X-Signature", sig)
 
     with urllib.request.urlopen(req, timeout=3) as resp:

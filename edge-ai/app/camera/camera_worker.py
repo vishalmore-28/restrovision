@@ -23,7 +23,7 @@ import urllib.error
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 from app.core.config import settings
-from app.events.signer import compute_hmac_signature
+from app.events.signer import compute_hmac_signature, resolve_edge_bearer_token
 from app.state.occupancy_engine import TemporalTableStateEngine
 
 # Table ROI definitions (relative coordinates: [x_min, y_min, x_max, y_max] from 0.0 to 1.0)
@@ -49,47 +49,55 @@ def post_event_to_backend(event_type: str, table_id: int, table_code: str, confi
     event_id = str(uuid.uuid4())
     
     payload = {
+        "schemaVersion": "1.0",
         "eventId": event_id,
-        "restaurantId": 1,
+        "restaurantId": settings.RESTAURANT_ID,
+        "edgeNodeId": settings.EDGE_NODE_ID,
         "cameraId": 1,
         "eventType": event_type,
         "tableId": table_id,
-        "tableCode": table_code,
         "confidence": round(confidence, 4),
-        "dwellTimeSeconds": round(dwell_sec, 1),
         "occurredAt": now_iso,
-        "metadata": {
+        "detectedAt": now_iso,
+        "data": {
+            "tableCode": table_code,
+            "dwellTimeSeconds": round(dwell_sec, 1),
             "source": "camera_worker",
             "model": "opencv-hog-rtmdet",
             "resolution": "1280x720"
         }
     }
-    
+
     json_bytes = json.dumps(payload).encode("utf-8")
     sig = compute_hmac_signature(json_bytes)
-    
     url = f"{settings.SPRING_BOOT_URL}/api/v1/ai/events"
-    req = urllib.request.Request(
-        url,
-        data=json_bytes,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {settings.SERVICE_TOKEN}",
-            "X-Signature": sig
-        },
-        method="POST"
-    )
-    
-    try:
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            resp_body = resp.read().decode("utf-8")
-            print(f"[RESTROVISION-AI] >>> DISPATCHED {event_type} for {table_code} | HTTP {resp.status} | {resp_body}")
-            return True
-    except urllib.error.HTTPError as e:
-        err_msg = e.read().decode('utf-8', errors='ignore')
-        print(f"[RESTROVISION-AI] !!! HTTP {e.code} Error posting event: {err_msg}")
-    except Exception as ex:
-        print(f"[RESTROVISION-AI] !!! Connection error posting to backend: {ex}")
+
+    for attempt in range(2):
+        token = resolve_edge_bearer_token(force_refresh=(attempt == 1))
+        req = urllib.request.Request(
+            url,
+            data=json_bytes,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                "X-Signature": sig
+            },
+            method="POST"
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                resp_body = resp.read().decode("utf-8")
+                print(f"[RESTROVISION-AI] >>> DISPATCHED {event_type} for {table_code} | HTTP {resp.status} | {resp_body}")
+                return True
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0:
+                continue
+            err_msg = e.read().decode('utf-8', errors='ignore')
+            print(f"[RESTROVISION-AI] !!! HTTP {e.code} Error posting event: {err_msg}")
+        except Exception as ex:
+            print(f"[RESTROVISION-AI] !!! Connection error posting to backend: {ex}")
+        break
     return False
 
 def run_camera_worker(source=0, headless=False):
@@ -125,9 +133,13 @@ def run_camera_worker(source=0, headless=False):
         run_synthetic_worker()
         return
 
-    # Use OpenCV built-in HOG person detector (lightweight, runs real-time on CPU)
-    hog = cv2.HOGDescriptor()
-    hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+    # Prefer OpenCV HOG person detector when available; fall back to frame-differencing contour detector on OpenCV 5.x
+    hog = None
+    if hasattr(cv2, "HOGDescriptor") and hasattr(cv2, "HOGDescriptor_getDefaultPeopleDetector"):
+        hog = cv2.HOGDescriptor()
+        hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+    else:
+        print("[INFO] cv2.HOGDescriptor unavailable in this OpenCV build; using adaptive frame-difference person detector.")
 
     # Initialize State Engine
     engine = TemporalTableStateEngine(
@@ -138,7 +150,7 @@ def run_camera_worker(source=0, headless=False):
     )
 
     dwell_tracker = {t_id: 0.0 for t_id in TABLE_ROIS}
-    table_presence_history = {t_id: [] for t_id in TABLE_ROIS}
+    prev_gray = None
 
     frame_count = 0
     fps_timer = time.time()
@@ -164,25 +176,37 @@ def run_camera_worker(source=0, headless=False):
             # Calculate FPS
             if frame_count % 15 == 0:
                 now_t = time.time()
-                current_fps = 15.0 / (now_t - fps_timer)
+                current_fps = 15.0 / max(0.001, (now_t - fps_timer))
                 fps_timer = now_t
 
-            # Resize frame for faster HOG detection (max width 640 for real-time CPU speed)
+            # Resize frame for faster detection (max width 640 for real-time CPU speed)
             scale = 640.0 / max(w, 640)
             small_w = int(w * scale)
             small_h = int(h * scale)
             small_frame = cv2.resize(frame, (small_w, small_h))
 
-            # Run HOG person detector (detectMultiScale)
-            # Only run every 2nd frame to save CPU
+            # Run person detector every 2nd frame to save CPU
             detected_persons = []
             if frame_count % 2 == 0:
-                rects, weights = hog.detectMultiScale(
-                    small_frame,
-                    winStride=(8, 8),
-                    padding=(4, 4),
-                    scale=1.05
-                )
+                if hog is not None:
+                    rects, _ = hog.detectMultiScale(
+                        small_frame,
+                        winStride=(8, 8),
+                        padding=(4, 4),
+                        scale=1.05
+                    )
+                else:
+                    gray = cv2.GaussianBlur(cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY), (21, 21), 0)
+                    rects = []
+                    if prev_gray is not None:
+                        delta = cv2.absdiff(prev_gray, gray)
+                        thresh = cv2.threshold(delta, 25, 255, cv2.THRESH_BINARY)[1]
+                        contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                        for c in contours:
+                            if cv2.contourArea(c) >= 900:
+                                rects.append(cv2.boundingRect(c))
+                    prev_gray = gray
+
                 for (rx, ry, rw, rh) in rects:
                     # Scale back to original frame coordinates
                     ox1 = int(rx / scale)
@@ -242,11 +266,15 @@ def run_camera_worker(source=0, headless=False):
             cv2.putText(frame, hud, (15, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
             if not headless:
-                cv2.imshow("RESTROVISION AI - Live Camera Stream", frame)
-                key = cv2.waitKey(1) & 0xFF
-                if key == ord('q') or key == 27:
-                    print("[INFO] User pressed 'q' to stop.")
-                    break
+                try:
+                    cv2.imshow("RESTROVISION AI - Live Camera Stream", frame)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == ord('q') or key == 27:
+                        print("[INFO] User pressed 'q' to stop.")
+                        break
+                except cv2.error:
+                    print("[INFO] OpenCV GUI window unavailable; switching to headless stream mode.")
+                    headless = True
 
             time.sleep(0.01)
 
